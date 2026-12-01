@@ -10,8 +10,8 @@ import java.net.URL
 
 /** Скачивает фото, видео или MP3 по прямой HTTPS-ссылке в память телефона (Android 10+). */
 object Saver {
-    /** Вызывать не из UI-потока. Возвращает название альбома. */
-    fun save(context: Context, link: String): String {
+    /** Вызывать не из UI-потока. Возвращает сохранённый файл. */
+    fun save(context: Context, link: String, progress: (String) -> Unit): Item {
         val url = URL(link.trim())
         require(url.protocol == "https") { "Нужна ссылка https://" }
         val c = url.openConnection() as HttpURLConnection
@@ -46,10 +46,25 @@ object Saver {
             val resolver = context.contentResolver
             val item = resolver.insert(collection, values) ?: error("Не удалось создать файл")
             try {
-                val copied = c.inputStream.use { input ->
-                    resolver.openOutputStream(item)!!.use { input.copyTo(it) }
-                }
                 val expected = c.contentLengthLong
+                var copied = 0L
+                c.inputStream.use { input ->
+                    resolver.openOutputStream(item)!!.use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var shown = 0L
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            output.write(buffer, 0, n)
+                            copied += n
+                            if (copied - shown >= 512 * 1024) {
+                                shown = copied
+                                progress(if (expected > 0) "Скачано ${copied * 100 / expected}%"
+                                    else "Скачано ${copied / 1024 / 1024} МБ")
+                            }
+                        }
+                    }
+                }
                 check(expected < 0 || copied == expected) { "Файл скачан не полностью" }
                 resolver.update(item, ContentValues().apply {
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -58,7 +73,7 @@ object Saver {
                 resolver.delete(item, null, null)
                 throw e
             }
-            return folder
+            return Item("$folder/$name", item.toString(), type)
         } finally {
             c.disconnect()
         }

@@ -2,12 +2,18 @@ package app.vsfera
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.widget.*
@@ -27,6 +33,7 @@ class MainActivity : Activity() {
     }
     private val auth by lazy { VkAuth(this) }
     private val prefs by lazy { getSharedPreferences("app", MODE_PRIVATE) }
+    private val store by lazy { Store(this) }
     private var tab = 0
     private lateinit var look: Palette
 
@@ -45,6 +52,12 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handle(intent)
+    }
+
+    override fun onDestroy() {
+        PlayerService.listener = null
+        Downloads.listener = null
+        super.onDestroy()
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -76,7 +89,7 @@ class MainActivity : Activity() {
 
     private fun render() {
         look = themes[prefs.getInt("look", 0)]
-        val titles = listOf("Главная", "Музыка", "Профиль")
+        val titles = listOf("Главная", "Музыка", "Файлы", "Профиль")
         val root = column().apply {
             setBackgroundColor(look.bg)
             fitsSystemWindows = true
@@ -87,16 +100,19 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(-1, -2))
 
         val content = column().apply { setPadding(0, dp(8), 0, dp(8)) }
+        PlayerService.listener = null
+        Downloads.listener = null
         when (tab) {
             0 -> home(content)
             1 -> music(content)
+            2 -> files(content)
             else -> profile(content)
         }
         root.addView(ScrollView(this).apply { addView(content) },
             LinearLayout.LayoutParams(-1, 0, 1f))
 
         val bar = LinearLayout(this).apply { setBackgroundColor(look.card) }
-        listOf("⌂", "♫", "☺").forEachIndexed { i, icon ->
+        listOf("⌂", "♫", "⇩", "☺").forEachIndexed { i, icon ->
             val item = label("$icon\n${titles[i]}", 13f, if (i == tab) look.accent else Color.GRAY).apply {
                 gravity = Gravity.CENTER
                 setPadding(0, dp(8), 0, dp(10))
@@ -108,80 +124,221 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
+    private fun hint(s: String) = label(s, 14f, Color.GRAY)
+
+    private fun row(vararg buttons: Button) = LinearLayout(this).apply {
+        buttons.forEach {
+            addView(it, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                topMargin = dp(10); marginEnd = dp(4)
+            })
+        }
+    }
+
+    private fun input(placeholder: String) = EditText(this).apply {
+        hint = placeholder
+        setTextColor(look.text)
+        setHintTextColor(Color.GRAY)
+    }
+
+    private fun confirm(question: String, action: () -> Unit) {
+        AlertDialog.Builder(this).setMessage(question)
+            .setPositiveButton("Да") { _, _ -> action() }
+            .setNegativeButton("Нет", null).show()
+    }
+
+    private fun open(intent: Intent) {
+        try {
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            toast("Нет подходящего приложения")
+        }
+    }
+
+    private fun share(text: String) {
+        if (text.isBlank()) { toast("Черновик пуст"); return }
+        val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+        open(Intent.createChooser(send, "Поделиться"))
+    }
+
     private fun home(box: LinearLayout) {
-        val draft = EditText(this).apply {
-            hint = "Что у вас нового?"
+        box.addView(card("VK", hint("Лента и сообщения открываются на официальном сайте в браузере."),
+            button("Открыть VK") {
+                open(Intent(Intent.ACTION_VIEW, Uri.parse("https://m.vk.com/")))
+            }))
+
+        val draft = input("Что у вас нового?").apply {
             minLines = 4
             gravity = Gravity.TOP
-            setTextColor(look.text)
-            setHintTextColor(Color.GRAY)
             setText(prefs.getString("draft", ""))
-            addTextChangedListener(object : android.text.TextWatcher {
-                override fun afterTextChanged(s: android.text.Editable?) {
+            addTextChangedListener(object : TextWatcher {
+                override fun afterTextChanged(s: Editable?) {
                     prefs.edit().putString("draft", s.toString()).apply()
                 }
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             })
         }
-        box.addView(card("Черновик", draft, button("Поделиться") {
-            val send = Intent(Intent.ACTION_SEND).setType("text/plain")
-                .putExtra(Intent.EXTRA_TEXT, draft.text.toString())
-            startActivity(Intent.createChooser(send, "Поделиться"))
-        }))
-
-        val link = EditText(this).apply {
-            hint = "Прямая ссылка на фото, видео или MP3"
-            setSingleLine()
-            setTextColor(look.text)
-            setHintTextColor(Color.GRAY)
-        }
-        box.addView(card("Скачать файл", link, button("Скачать") {
-            val address = link.text.toString()
-            val app = applicationContext
-            toast("Скачивание началось, не закрывайте приложение")
-            thread {
-                val result = runCatching { Saver.save(app, address) }
-                runOnUiThread {
-                    result.onSuccess { toast("Сохранено: $it") }
-                        .onFailure { toast("Ошибка: ${it.message}") }
+        box.addView(card("Новый черновик", draft, row(
+            button("Сохранить") {
+                val text = draft.text.toString()
+                if (text.isNotBlank()) {
+                    store.setDrafts(listOf(text) + store.drafts())
+                    prefs.edit().remove("draft").apply()
+                    render()
                 }
-            }
-        }))
+            },
+            button("Поделиться") { share(draft.text.toString()) })))
+
+        store.drafts().forEachIndexed { i, text ->
+            fun without() = store.drafts().filterIndexed { n, _ -> n != i }
+            box.addView(card("Черновик ${i + 1}", label(text, 15f), row(
+                button("Изменить") {
+                    // Несохранённый текст из редактора не теряется
+                    val unsaved = draft.text.toString()
+                    store.setDrafts((if (unsaved.isNotBlank()) listOf(unsaved) else emptyList()) + without())
+                    prefs.edit().putString("draft", text).apply()
+                    render()
+                },
+                button("Отправить") { share(text) },
+                button("Удалить") {
+                    confirm("Удалить черновик?") { store.setDrafts(without()); render() }
+                })))
+        }
     }
 
     private fun music(box: LinearLayout) {
-        box.addView(card("Музыка с телефона",
-            label("Играет и при выключенном экране. Управление — в уведомлении.", 14f, Color.GRAY),
-            button("Выбрать треки") {
-                if (Build.VERSION.SDK_INT >= 33)
-                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        val now = label("", 15f)
+        val toggle = button("") { control(PlayerService.TOGGLE) }
+        PlayerService.listener = {
+            now.text = PlayerService.current ?: "Ничего не играет"
+            toggle.text = if (PlayerService.playing) "Пауза" else "Играть"
+        }
+        PlayerService.listener?.invoke()
+        box.addView(card("Сейчас играет", now, row(
+            button("Назад") { control(PlayerService.PREV) },
+            toggle,
+            button("Дальше") { control(PlayerService.NEXT) }),
+            button("Стоп") { control(PlayerService.STOP) }))
+
+        val tracks = store.items("tracks")
+        box.addView(card("Моя музыка (${tracks.size})",
+            hint("Нажмите на трек, чтобы включить. Удержание убирает его из списка."),
+            button("Добавить треки") {
                 val pick = Intent(Intent.ACTION_OPEN_DOCUMENT)
                     .addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*")
                     .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                 startActivityForResult(pick, 1)
             }))
+        tracks.forEachIndexed { i, track ->
+            box.addView(card(track.title).apply {
+                setOnClickListener { play(i) }
+                setOnLongClickListener {
+                    confirm("Убрать из списка? Файл останется на телефоне.") {
+                        store.setItems("tracks", store.items("tracks").filter { it.uri != track.uri })
+                        runCatching {
+                            contentResolver.releasePersistableUriPermission(
+                                Uri.parse(track.uri), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        render()
+                    }
+                    true
+                }
+            })
+        }
+    }
+
+    private fun control(command: String) {
+        if (PlayerService.current == null) {
+            if (command != PlayerService.STOP) play(0)
+        } else startService(Intent(this, PlayerService::class.java).setAction(command))
+    }
+
+    private fun play(start: Int) {
+        val tracks = store.items("tracks")
+        if (tracks.isEmpty()) { toast("Сначала добавьте треки"); return }
+        if (Build.VERSION.SDK_INT >= 33)
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        val clip = ClipData.newRawUri("audio", Uri.parse(tracks[0].uri))
+        tracks.drop(1).forEach { clip.addItem(ClipData.Item(Uri.parse(it.uri))) }
+        val intent = Intent(this, PlayerService::class.java).setAction(PlayerService.PLAY)
+            .putStringArrayListExtra(PlayerService.TITLES, ArrayList(tracks.map { it.title }))
+            .putExtra(PlayerService.START, start)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        intent.clipData = clip
+        startForegroundService(intent)
+    }
+
+    private fun files(box: LinearLayout) {
+        val link = input("Прямая ссылка на фото, видео или MP3").apply { setSingleLine() }
+        val status = hint("")
+        box.addView(card("Скачать файл", link, button("Скачать") {
+            Downloads.start(this, link.text.toString())
+        }, status))
+        var last = store.items("history").size to store.items("history").firstOrNull()
+        Downloads.listener = {
+            status.text = Downloads.status
+            val now = store.items("history").size to store.items("history").firstOrNull()
+            if (now != last) { last = now; render() }
+        }
+        status.text = Downloads.status
+
+        val history = store.items("history")
+        if (history.isEmpty()) box.addView(card("История пуста"))
+        history.forEach { file ->
+            box.addView(card(file.title.substringAfterLast('/'), hint(file.title)).apply {
+                setOnClickListener {
+                    open(Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(Uri.parse(file.uri), file.type)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                }
+            })
+        }
+        if (history.isNotEmpty()) box.addView(card("История", button("Очистить") {
+            confirm("Очистить историю? Файлы останутся на телефоне.") {
+                store.setItems("history", emptyList()); render()
+            }
+        }))
     }
 
     private fun profile(box: LinearLayout) {
-        box.addView(card(prefs.getString("name", null) ?: "Гость", button("Войти через VK ID") {
-            if (BuildConfig.VK_APP_ID == "0") toast("Укажите VK_APP_ID в gradle.properties")
-            else startActivity(Intent(Intent.ACTION_VIEW, auth.loginUri()))
-        }))
+        val name = prefs.getString("name", null)
+        val action = if (name == null) button("Войти через VK ID") {
+            if (BuildConfig.VK_APP_ID == "0") toast("Вход пока не настроен: нужен VK_APP_ID")
+            else open(Intent(Intent.ACTION_VIEW, auth.loginUri()))
+        } else button("Выйти") { prefs.edit().remove("name").apply(); render() }
+        box.addView(card(name ?: "Гость", action))
         box.addView(card("Оформление", button("Тема: ${look.name}") {
             prefs.edit().putInt("look", (themes.indexOf(look) + 1) % themes.size).apply()
             render()
         }))
+        box.addView(card("О приложении", hint("V Sfera 0.2. Без рекламы. Неофициальное приложение.")))
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != 1 || resultCode != RESULT_OK || data == null) return
-        val clip = data.clipData ?: data.data?.let { ClipData.newRawUri("audio", it) } ?: return
-        val play = Intent(this, PlayerService::class.java).setAction(PlayerService.PLAY)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        play.clipData = clip
-        startForegroundService(play)
+        val clip = data.clipData
+        val picked = if (clip != null) (0 until clip.itemCount).map { clip.getItemAt(it).uri }
+            else listOfNotNull(data.data)
+        val list = store.items("tracks").toMutableList()
+        for (uri in picked) {
+            if (list.size >= 500) { toast("В списке не больше 500 треков"); break }
+            if (list.any { it.uri == uri.toString() }) continue
+            // Сохраняем доступ к файлу после перезапуска приложения
+            runCatching {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                list.add(Item(fileName(uri), uri.toString()))
+            }.onFailure { toast("Не удалось добавить файл") }
+        }
+        store.setItems("tracks", list)
+        render()
+    }
+
+    private fun fileName(uri: Uri): String {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) return it.getString(0) ?: "Трек"
+        }
+        return "Трек"
     }
 
     private fun handle(i: Intent) {
@@ -192,7 +349,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 result.onSuccess {
                     prefs.edit().putString("name", it).apply()
-                    tab = 2
+                    tab = 3
                     render()
                 }.onFailure { toast("Ошибка входа: ${it.message}") }
             }

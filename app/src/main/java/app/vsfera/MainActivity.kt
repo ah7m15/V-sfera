@@ -16,8 +16,10 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebStorage
 import android.widget.*
-import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private class Palette(val name: String, val bg: Int, val card: Int, val text: Int, val accent: Int)
@@ -31,7 +33,7 @@ class MainActivity : Activity() {
             p("AMOLED", "#000000", "#0E0E12", "#E0E0E0", "#35D0C0")
         )
     }
-    private val auth by lazy { VkAuth(this) }
+    private var web: VkWeb? = null
     private val prefs by lazy { getSharedPreferences("app", MODE_PRIVATE) }
     private val store by lazy { Store(this) }
     private var tab = 0
@@ -41,7 +43,6 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         tab = savedInstanceState?.getInt("tab") ?: 0
         render()
-        handle(intent)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -49,14 +50,28 @@ class MainActivity : Activity() {
         outState.putInt("tab", tab)
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        handle(intent)
+    override fun onPause() {
+        super.onPause()
+        web?.view?.onPause()
+        CookieManager.getInstance().flush()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        web?.view?.onResume()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        val view = web?.view
+        if (tab == 0 && view != null && view.canGoBack()) view.goBack()
+        else super.onBackPressed()
     }
 
     override fun onDestroy() {
         PlayerService.listener = null
         Downloads.listener = null
+        web?.view?.let { (it.parent as? ViewGroup)?.removeView(it); it.destroy() }
         super.onDestroy()
     }
 
@@ -89,12 +104,13 @@ class MainActivity : Activity() {
 
     private fun render() {
         look = themes[prefs.getInt("look", 0)]
-        val titles = listOf("Главная", "Музыка", "Файлы", "Профиль")
+        val titles = listOf("VK", "Черновики", "Музыка", "Файлы", "Профиль")
         val root = column().apply {
             setBackgroundColor(look.bg)
             fitsSystemWindows = true
         }
-        root.addView(label(titles[tab], 22f).apply {
+        // На вкладке VK заголовок скрыт, чтобы сайту было больше места
+        if (tab != 0) root.addView(label(titles[tab], 22f).apply {
             setPadding(dp(16), dp(14), dp(16), dp(14))
             setBackgroundColor(look.card)
         }, LinearLayout.LayoutParams(-1, -2))
@@ -102,17 +118,24 @@ class MainActivity : Activity() {
         val content = column().apply { setPadding(0, dp(8), 0, dp(8)) }
         PlayerService.listener = null
         Downloads.listener = null
-        when (tab) {
-            0 -> home(content)
-            1 -> music(content)
-            2 -> files(content)
-            else -> profile(content)
+        if (tab == 0) {
+            // Один экземпляр на всё приложение: страница не перезагружается
+            val page = web ?: VkWeb(this).also { web = it }
+            (page.view.parent as? ViewGroup)?.removeView(page.view)
+            root.addView(page.view, LinearLayout.LayoutParams(-1, 0, 1f))
+        } else {
+            when (tab) {
+                1 -> home(content)
+                2 -> music(content)
+                3 -> files(content)
+                else -> profile(content)
+            }
+            root.addView(ScrollView(this).apply { addView(content) },
+                LinearLayout.LayoutParams(-1, 0, 1f))
         }
-        root.addView(ScrollView(this).apply { addView(content) },
-            LinearLayout.LayoutParams(-1, 0, 1f))
 
         val bar = LinearLayout(this).apply { setBackgroundColor(look.card) }
-        listOf("⌂", "♫", "⇩", "☺").forEachIndexed { i, icon ->
+        listOf("⌂", "✎", "♫", "⇩", "☺").forEachIndexed { i, icon ->
             val item = label("$icon\n${titles[i]}", 13f, if (i == tab) look.accent else Color.GRAY).apply {
                 gravity = Gravity.CENTER
                 setPadding(0, dp(8), 0, dp(10))
@@ -161,11 +184,6 @@ class MainActivity : Activity() {
     }
 
     private fun home(box: LinearLayout) {
-        box.addView(card("VK", hint("Лента и сообщения открываются на официальном сайте в браузере."),
-            button("Открыть VK") {
-                open(Intent(Intent.ACTION_VIEW, Uri.parse("https://m.vk.com/")))
-            }))
-
         val draft = input("Что у вас нового?").apply {
             minLines = 4
             gravity = Gravity.TOP
@@ -301,21 +319,27 @@ class MainActivity : Activity() {
     }
 
     private fun profile(box: LinearLayout) {
-        val name = prefs.getString("name", null)
-        val action = if (name == null) button("Войти через VK ID") {
-            if (BuildConfig.VK_APP_ID == "0") toast("Вход пока не настроен: нужен VK_APP_ID")
-            else open(Intent(Intent.ACTION_VIEW, auth.loginUri()))
-        } else button("Выйти") { prefs.edit().remove("name").apply(); render() }
-        box.addView(card(name ?: "Гость", action))
+        box.addView(card("Аккаунт VK", hint("Вход выполняется на вкладке VK."),
+            button("Выйти из VK") {
+                confirm("Выйти из аккаунта VK?") {
+                    CookieManager.getInstance().removeAllCookies {
+                        CookieManager.getInstance().flush()
+                        WebStorage.getInstance().deleteAllData()
+                        web?.let { it.view.clearHistory(); it.home() }
+                        toast("Вы вышли из VK")
+                    }
+                }
+            }))
         box.addView(card("Оформление", button("Тема: ${look.name}") {
             prefs.edit().putInt("look", (themes.indexOf(look) + 1) % themes.size).apply()
             render()
         }))
-        box.addView(card("О приложении", hint("V Sfera 0.2. Без рекламы. Неофициальное приложение.")))
+        box.addView(card("О приложении", hint("V Sfera 0.3. Неофициальное приложение. Своей рекламы нет; на сайте VK она остаётся.")))
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == VkWeb.FILES) { web?.onFiles(resultCode, data); return }
         if (requestCode != 1 || resultCode != RESULT_OK || data == null) return
         val clip = data.clipData
         val picked = if (clip != null) (0 until clip.itemCount).map { clip.getItemAt(it).uri }
@@ -339,21 +363,6 @@ class MainActivity : Activity() {
             if (it.moveToFirst()) return it.getString(0) ?: "Трек"
         }
         return "Трек"
-    }
-
-    private fun handle(i: Intent) {
-        val uri = i.data ?: return
-        i.data = null
-        thread {
-            val result = runCatching { auth.finish(uri) }
-            runOnUiThread {
-                result.onSuccess {
-                    prefs.edit().putString("name", it).apply()
-                    tab = 3
-                    render()
-                }.onFailure { toast("Ошибка входа: ${it.message}") }
-            }
-        }
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
